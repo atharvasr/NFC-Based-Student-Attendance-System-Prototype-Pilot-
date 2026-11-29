@@ -17,8 +17,3 @@ class StudentInfoSystemAdapter(Protocol):
 
     def sync_classes(self) -> list[SyncError]:
         """Pull the official subjects/timetable, matching on subject_code."""
-        ...
-
-    def reconcile(self, class_id: int) -> list[SyncError]:
-        """Compare local records with the external system and report differences."""
-        ...
