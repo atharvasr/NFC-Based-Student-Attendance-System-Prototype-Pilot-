@@ -5,7 +5,6 @@ All time decisions use the SERVER clock (datetime.now()). Scanners never send a 
 import sqlite3
 from datetime import datetime
 
-
 class SessionStillOpen(Exception):
     pass
 
