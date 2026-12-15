@@ -10,7 +10,7 @@ from typing import Protocol
 
  @dataclass
 class SyncError:
-    record: str   # e.g. "student university_student_id=..." or "class_id=..."
+    record: str   # e.g. "student university_student_id=...." or "class_id=..."
     message: str
 
 class StudentInfoSystemAdapter(Protocol):
