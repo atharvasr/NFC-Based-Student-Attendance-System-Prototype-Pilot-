@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
     reason     TEXT
 );
 """
+CHECK (date(session_date) IS session_date
+       AND time(start_time) IS start_time
+       AND time(end_time) IS end_time
+       AND start_time < end_time)
 
 
 def get_connection() -> sqlite3.Connection:
