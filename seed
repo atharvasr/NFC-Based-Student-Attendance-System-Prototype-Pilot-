@@ -1,16 +1,28 @@
-"""Reset test data (devices are kept).
-
-    python seed.py              # a class is open right now (started 5 min ago)
-    python seed.py --no-active  # the class window already closed 10 min ago
-
-Do not run close to midnight: times are computed from the current clock.
+```python
 """
-import sys
+Reset and seed test data.
+
+Usage:
+    python seed.py
+        Creates a currently active class.
+
+    python seed.py --no-active
+        Creates a class that ended 10 minutes ago.
+
+WARNING:
+    This script resets test tables.
+    Device records are preserved.
+
+    Avoid running close to midnight.
+"""
+
+import argparse
+import sqlite3
 from datetime import datetime, timedelta
 
 from database import db, init_db
 
-# (student_id, university_student_id, name, section) -- ids are placeholders
+
 STUDENTS = [
     (101, "TEST-0101", "Atharva", "CSE-A"),
     (102, "TEST-0102", "Krishna", "CSE-A"),
@@ -18,58 +30,157 @@ STUDENTS = [
     (104, "TEST-0104", "Neel", "CSE-B"),
 ]
 
-# (student_id, token, active)
 CREDENTIALS = [
     (101, "04A1B2C3D4", 1),
     (102, "04B2C3D4E5", 1),
-    (103, "04DEADBEEF", 0),  # revoked (lost card)
-    (104, "04C0FFEE01", 1),  # CSE-B: no class open for this section
+    (103, "04DEADBEEF", 0),
+    (104, "04C0FFEE01", 1),
 ]
 
-DROP_ORDER = ("attendance", "scan_log", "audit_log", "class_sessions", "credentials", "students")
+RESET_TABLES = (
+    "attendance",
+    "scan_log",
+    "audit_log",
+    "class_sessions",
+    "credentials",
+    "students",
+)
 
 
-def main() -> None:
-    no_active = "--no-active" in sys.argv
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Reset and seed attendance test data."
+    )
+
+    parser.add_argument(
+        "--no-active",
+        action="store_true",
+        help="Create a class that ended 10 minutes ago.",
+    )
+
+    return parser.parse_args()
+
+
+def get_class_times(no_active):
     now = datetime.now().replace(microsecond=0)
+
+    if no_active:
+        start = now - timedelta(minutes=70)
+        end = now - timedelta(minutes=10)
+    else:
+        start = now - timedelta(minutes=5)
+        end = now + timedelta(minutes=55)
+
+    return now, start, end
+
+
+def reset_database():
+    with db() as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+
+        for table in RESET_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+    init_db()
+
+
+def seed_database(no_active):
+    now, start, end = get_class_times(no_active)
+
     today = now.strftime("%Y-%m-%d")
     yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
 
-    if no_active:
-        start, end = now - timedelta(minutes=70), now - timedelta(minutes=10)
-    else:
-        start, end = now - timedelta(minutes=5), now + timedelta(minutes=55)
-
-    with db() as conn:
-        for table in DROP_ORDER:
-            conn.execute(f"DROP TABLE IF EXISTS {table}")
-    init_db()
-
     with db() as conn:
         conn.executemany(
-            "INSERT INTO students (student_id, university_student_id, name, section) VALUES (?, ?, ?, ?)",
+            """
+            INSERT INTO students
+            (student_id, university_student_id, name, section)
+            VALUES (?, ?, ?, ?)
+            """,
             STUDENTS,
         )
-        conn.executemany("INSERT INTO credentials (student_id, token, active) VALUES (?, ?, ?)", CREDENTIALS)
-        # class_id 1: today's class
-        conn.execute(
-            "INSERT INTO class_sessions (subject_code, subject, section, session_date, start_time, end_time) "
-            "VALUES ('PHY101', 'Engineering Physics', 'CSE-A', ?, ?, ?)",
-            (today, start.strftime("%H:%M:%S"), end.strftime("%H:%M:%S")),
+
+        conn.executemany(
+            """
+            INSERT INTO credentials
+            (student_id, token, active)
+            VALUES (?, ?, ?)
+            """,
+            CREDENTIALS,
         )
-        # class_id 2: yesterday's class, already over, not yet finalized
+
         conn.execute(
-            "INSERT INTO class_sessions (subject_code, subject, section, session_date, start_time, end_time) "
-            "VALUES ('MAT101', 'Mathematics', 'CSE-A', ?, '09:10:00', '10:00:00')",
-            (yesterday,),
+            """
+            INSERT INTO class_sessions
+            (subject_code, subject, section, session_date,
+             start_time, end_time)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "PHY101",
+                "Engineering Physics",
+                "CSE-A",
+                today,
+                start.strftime("%H:%M:%S"),
+                end.strftime("%H:%M:%S"),
+            ),
         )
+
         conn.execute(
-            "INSERT INTO attendance (student_id, class_id, credential_id, scan_time, status, source) "
-            "VALUES (101, 2, 1, ?, 'PRESENT', 'scanner')",
-            (f"{yesterday} 09:14:02",),
+            """
+            INSERT INTO class_sessions
+            (subject_code, subject, section, session_date,
+             start_time, end_time)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "MAT101",
+                "Mathematics",
+                "CSE-A",
+                yesterday,
+                "09:10:00",
+                "10:00:00",
+            ),
         )
-    print(f"Seeded. Class 1 window: {start:%H:%M:%S} - {end:%H:%M:%S} ({'closed' if no_active else 'open'})")
+
+        conn.execute(
+            """
+            INSERT INTO attendance
+            (student_id, class_id, credential_id,
+             scan_time, status, source)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                101,
+                2,
+                1,
+                f"{yesterday} 09:14:02",
+                "PRESENT",
+                "scanner",
+            ),
+        )
+
+    status = "closed" if no_active else "open"
+
+    print("\nDatabase seeded successfully.")
+    print(f"Class 1: PHY101 - Engineering Physics")
+    print(f"Section: CSE-A")
+    print(f"Time: {start:%H:%M:%S} - {end:%H:%M:%S}")
+    print(f"Status: {status}")
+
+
+def main():
+    args = parse_args()
+
+    try:
+        reset_database()
+        seed_database(args.no_active)
+
+    except sqlite3.Error as error:
+        print(f"Database error: {error}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
     main()
+```
