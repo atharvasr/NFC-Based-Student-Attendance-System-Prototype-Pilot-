@@ -1,1 +1,222 @@
-
+import hmac
+import os
+from contextlib import asynccontextmanager
+from fastapi import Depends, FastAPI, Header, HTTPException
+from attendance import (
+    SessionStillOpen,
+    audit,
+    correct_attendance,
+    finalize_all_due,
+    finalize_session,
+    process_scan,
+)
+from database import db, init_db
+from schemas import CorrectionRequest, ScanRequest, ScanResponse
+from security import authenticate_device
+# ---------------------------------------------------------
+# Application lifecycle
+# ---------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize the database when the application starts."""
+    init_db()
+    if not os.environ.get("ADMIN_KEY"):
+        print(
+            "WARNING: ADMIN_KEY is not configured. "
+            "Admin endpoints will return 503."
+        )
+    yield
+app = FastAPI(
+    title="NFC Attendance System",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+# ---------------------------------------------------------
+# Admin authentication
+# ---------------------------------------------------------
+def require_admin(x_admin_key: str = Header()) -> None:
+    """Verify the shared administrator API key."""
+    expected_key = os.environ.get("ADMIN_KEY")
+    if not expected_key:
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_KEY is not configured on the server.",
+        )
+    if not hmac.compare_digest(
+        x_admin_key.encode(),
+        expected_key.encode(),
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid admin key.",
+        )
+# ---------------------------------------------------------
+# Health check
+# ---------------------------------------------------------
+@app.get("/health")
+def health_check() -> dict:
+    """Check whether the API is running."""
+    return {"ok": True}
+# ---------------------------------------------------------
+# Scanner API
+# ---------------------------------------------------------
+@app.post(
+    "/scan",
+    response_model=ScanResponse,
+    response_model_exclude_none=True,
+)
+def scan(
+    request: ScanRequest,
+    x_device_id: str = Header(),
+    x_device_key: str = Header(),
+) -> dict:
+    with db() as conn:
+        # Authenticate the scanning device.
+        authorized = authenticate_device(
+            conn,
+            x_device_id,
+            x_device_key,
+        )
+        if authorized:
+            result = process_scan(
+                conn,
+                request.token,
+                x_device_id,
+            )
+        else:
+            audit(
+                conn,
+                f"device:{x_device_id[:40]}",
+                "device_auth_failed",
+            )
+    if not authorized:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid device credentials.",
+        )
+    return result
+# ---------------------------------------------------------
+# Admin API
+# ---------------------------------------------------------
+# Prototype authentication uses one shared admin key.
+# Individual staff accounts can be introduced later.
+@app.post(
+    "/admin/sessions/{class_id}/finalize",
+    dependencies=[Depends(require_admin)],
+)
+def finalize_class_session(class_id: int) -> dict:
+    with db() as conn:
+        try:
+            return finalize_session(
+                conn,
+                class_id,
+                actor="admin",
+            )
+        except LookupError as error:
+            raise HTTPException(
+                status_code=404,
+                detail=str(error),
+            ) from error
+        except SessionStillOpen as error:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Session is still open: {error}",
+            ) from error
+@app.post(
+    "/admin/finalize-due",
+    dependencies=[Depends(require_admin)],
+)
+def finalize_due_sessions() -> dict:
+    with db() as conn:
+        finalized_count = finalize_all_due(
+            conn,
+            actor="admin",
+        )
+    return {
+        "sessions_finalized": finalized_count,
+    }
+@app.post(
+    "/admin/attendance/correct",
+    dependencies=[Depends(require_admin)],
+)
+def correct_attendance_record(
+    request: CorrectionRequest,
+) -> dict:
+    with db() as conn:
+        try:
+            return correct_attendance(
+                conn,
+                request.student_id,
+                request.class_id,
+                request.new_status,
+                request.reason,
+                f"staff:{request.staff_name}",
+            )
+        except LookupError as error:
+            raise HTTPException(
+                status_code=404,
+                detail=str(error),
+            ) from error
+@app.get(
+    "/admin/sessions/{class_id}/attendance",
+    dependencies=[Depends(require_admin)],
+)
+def get_session_attendance(class_id: int) -> dict:
+    with db() as conn:
+        # Retrieve session information.
+        session = conn.execute(
+            """
+            SELECT *
+            FROM class_sessions
+            WHERE class_id = ?
+            """,
+            (class_id,),
+        ).fetchone()
+        if session is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Session not found.",
+            )
+        # Retrieve attendance records for the session.
+        records = conn.execute(
+            """
+            SELECT
+                s.university_student_id,
+                s.name,
+                s.section,
+                a.status,
+                a.source,
+                a.scan_time
+            FROM attendance AS a
+            JOIN students AS s
+                ON s.student_id = a.student_id
+            WHERE a.class_id = ?
+            ORDER BY s.name
+            """,
+            (class_id,),
+        ).fetchall()
+    return {
+        "session": dict(session),
+        "records": [dict(record) for record in records],
+    }
+@app.get(
+    "/admin/audit",
+    dependencies=[Depends(require_admin)],
+)
+def get_audit_trail(limit: int = 50) -> list[dict]:
+    # Restrict the requested number of records.
+    safe_limit = max(1, min(limit, 500))
+    with db() as conn:
+        records = conn.execute(
+            """
+            SELECT *
+            FROM audit_log
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (safe_limit,),
+        ).fetchall()
+    return [
+        dict(record)
+        for record in records
+    ]
